@@ -21,7 +21,7 @@ __all__ = (
 )
 
 ERROR = "invalid spdm session"
-STAGES = ("version", "capability", "key", "binding", "session", "heartbeat")
+STAGES = ("version", "capability", "key", "binding", "session")
 POLICIES = ("strict", "relaxed")
 DEFAULT_POLICY = "strict"
 VERSIONS = ("1.0", "1.1", "1.2")
@@ -30,6 +30,7 @@ MAX_OFFER = 4
 MAX_FLAGS = 5
 HEX = frozenset("0123456789abcdef")
 LABELS = {"aead": "spdm-session-aead", "mac": "spdm-session-mac"}
+POLICY_LABEL = {"strict": "aead", "relaxed": "mac"}
 HEARTBEAT_LIMIT = {"strict": 60, "relaxed": 300}
 EXCHANGE_FIELDS = frozenset(
     {"version", "capabilities", "requester_random", "responder_random"}
@@ -124,7 +125,7 @@ def negotiate(offer, supported=VERSIONS):
     common = [item for item in VERSIONS if item in offered and item in agreed]
     if not common:
         raise ValueError(ERROR)
-    return common[0]
+    return common[-1]
 
 
 def parse_capabilities(flags, version=VERSIONS[-1]):
@@ -143,7 +144,7 @@ def parse_capabilities(flags, version=VERSIONS[-1]):
         chosen.add(flag)
     if "key_exchange" not in chosen:
         raise ValueError(ERROR)
-    if "psk" in chosen and _rank(current) < _rank("1.0"):
+    if "psk" in chosen and _rank(current) < _rank("1.1"):
         raise ValueError(ERROR)
     ordered = [flag for flag in CAPABILITIES if flag in chosen]
     return {
@@ -165,13 +166,13 @@ def transcript(exchange):
     responder = _random(exchange["responder_random"])
     if requester == responder:
         raise ValueError(ERROR)
-    joined = "+".join(exchange["capabilities"])
-    return "|".join((version, requester, responder, joined))
+    joined = "+".join(caps["flags"])
+    return "|".join((version, joined, requester, responder))
 
 
 def binding(exchange):
     """Fold the transcript into the binding octets."""
-    material = transcript(exchange)
+    material = "spdm-binding|" + transcript(exchange)
     return hashlib.sha256(material.encode("ascii")).hexdigest()
 
 
@@ -179,9 +180,8 @@ def derive_key(exchange, policy=DEFAULT_POLICY):
     """Derive the session key for one policy label."""
     if policy not in POLICIES:
         raise ValueError(ERROR)
-    label = LABELS["aead"]
-    version = _version(exchange["version"])
-    material = "|".join((label, binding(exchange)))
+    label = LABELS[POLICY_LABEL[policy]]
+    material = "|".join((label, _version(exchange["version"]), binding(exchange)))
     return hashlib.sha256(material.encode("ascii")).hexdigest()
 
 
@@ -219,7 +219,6 @@ def open_session(request, policy=DEFAULT_POLICY):
             raise ValueError(ERROR)
     except (ValueError, TypeError):
         return _reject("key", "key_invalid")
-    request["version"] = version
     exchange = {
         "version": version,
         "capabilities": request["capabilities"],
@@ -265,11 +264,11 @@ def heartbeat(session, tick, policy=DEFAULT_POLICY):
         raise ValueError(ERROR)
     elapsed = now - last
     limit = HEARTBEAT_LIMIT[policy]
-    if elapsed >= limit:
+    if elapsed > limit:
         return {
             "state": "expired",
             "sequence": 0,
-            "key": session["key"],
+            "key": "",
             "elapsed": elapsed,
             "limit": limit,
         }
